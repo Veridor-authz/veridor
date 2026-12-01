@@ -16,7 +16,7 @@
 # installed wheel reaches the image: no tests, docs, fixtures or demo server,
 # and no layer holding the wheel file. The mount needs BuildKit.
 
-FROM python:3.12-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111 AS build
+FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89 AS build
 WORKDIR /src
 COPY pyproject.toml README.pypi.md LICENSE NOTICE ./
 COPY src/ ./src/
@@ -29,7 +29,7 @@ RUN printf '%s\n' 'setuptools==84.2.1 --hash=sha256:ca140b45d5325a9478f880e35148
  && python -m pip wheel --no-cache-dir --no-deps --no-build-isolation --no-index \
       --wheel-dir /dist .
 
-FROM python:3.12-alpine@sha256:4c47124a8391cb7a9f571164147d154777cf012a4ece5f86097130d7a4478111
+FROM python:3.12-alpine@sha256:c5ba3deef00c7758561a0f03c26f44f10589263d40e732b8748e0d1f38f6dd89
 # The version label's default is the package version, kept in step by
 # scripts/release_check.py (`versions` checks it, `bump` rewrites it), so the
 # documented `docker build` above labels the image with the version
