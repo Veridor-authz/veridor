@@ -32,7 +32,7 @@
           "exclusiveMinimum": 0,
           "maximum": 60,
           "default": 10,
-          "description": "Per-request timeout. Capped: an unbounded timeout is how a run whose banner promised minutes takes hours against a half-open socket."
+          "description": "How long one wait may last: connecting to one address, or the gap before the next bytes arrive. The whole response gets four times this. Capped: an unbounded timeout is how a run whose banner promised minutes takes hours against a half-open socket."
         },
         "teardown_timeout_seconds": {
           "type": "number",

@@ -567,15 +567,35 @@ class DriftAgainstABlindBaselineTest(_DemoTarget):
     def test_a_baseline_recorded_against_a_dead_target_does_not_pass_the_gate(self) -> None:
         code, blind = self._record(DEAD_TARGET, "blind.json")
         self.assertEqual(code, 3)
+        fixed = create_demo_server("127.0.0.1", 0, vulnerable=False)
+        thread = loopback.start(fixed)
+        try:
+            for policy in ("opened", "any"):
+                with self.subTest(policy=policy):
+                    code, stdout, stderr = self._map(
+                        f"http://127.0.0.1:{fixed.server_port}",
+                        "--baseline", str(blind), "--fail-on-drift", policy)
+                    self.assertEqual(code, 3, stderr)
+                    self.assertIn("not one of", stderr)
+                    self.assertIn("measured in both", stderr)
+                    self.assertNotIn("the matrix moved", stdout)
+                    self.assertIn("compared nothing", stdout)
+        finally:
+            fixed.shutdown()
+            fixed.server_close()
+            thread.join(timeout=5)
+
+    def test_another_tenants_marker_outranks_a_blind_baseline(self) -> None:
+        """The marker needs no baseline to compare with, so 3 -- which CI may
+        be told to show as a warning -- would understate a live leak."""
+        _, blind = self._record(DEAD_TARGET, "blind.json")
         for policy in ("opened", "any"):
             with self.subTest(policy=policy):
                 code, stdout, stderr = self._map(
                     self.base_url, "--baseline", str(blind), "--fail-on-drift", policy)
-                self.assertEqual(code, 3, stderr)
-                self.assertIn("not one of", stderr)
-                self.assertIn("measured in both", stderr)
-                self.assertNotIn("the matrix moved", stdout)
-                self.assertIn("compared nothing", stdout)
+                self.assertEqual(code, 1, stderr)
+                self.assertIn("marker_appeared", stdout)
+                self.assertIn("NOT ONE CELL WAS MEASURED IN BOTH RUNS", stdout)
 
     def test_control_discovery_against_the_same_baseline_still_exits_zero(self) -> None:
         _, blind = self._record(DEAD_TARGET, "blind.json")

@@ -246,6 +246,13 @@ PASS_DISCLOSURE_GROUPS: tuple[tuple[str, str, str], ...] = (
         "matched denial over one may be the target refusing the missing field "
         "rather than the identity",
     ),
+    (
+        "marker_probe_failed",
+        "check_id",
+        "Marker probe failed: {count} marker_probe request(s) did not observe "
+        "the identity's own marker, so its credential or its marker is not live "
+        "and the marker_probe proves nothing in this run",
+    ),
 )
 
 #: The short label each format puts in front of one entry's statement.
@@ -254,7 +261,25 @@ PASS_DISCLOSURE_LABELS: dict[str, str] = {
     "oracle_disclosures": "Unproven oracle",
     "fabricated_credential_served": "Fabricated credential served",
     "injection_disclosures": "Injection not applied",
+    "marker_probe_failed": "Marker probe failed",
 }
+
+
+def _failed_marker_probes(document: Mapping[str, Any]) -> list[Mapping[str, Any]]:
+    """One entry per ``marker_controls`` record that did not verify.
+
+    Recorded in the run document since marker_probe existed and printed
+    nowhere: a token expired, its marker_probe said so, and the run exited 0
+    without a word (measured)."""
+    return [
+        {
+            "check_id": "marker_probe",
+            "identity": control.get("identity"),
+            "statement": str(control.get("reason")),
+        }
+        for control in _disclosure_entries(document.get("marker_controls"))
+        if control.get("state") == "unverified"
+    ]
 
 
 def _disclosure_entries(value: Any) -> list[Mapping[str, Any]]:
@@ -287,6 +312,7 @@ def pass_disclosures(document: Mapping[str, Any]) -> list[tuple[str, str, str, l
             entry for entry in oracle if entry.get("control_source") == "fabricated_credential"
         ],
         "injection_disclosures": _disclosure_entries(document.get("injection_disclosures")),
+        "marker_probe_failed": _failed_marker_probes(document),
     }
     return [
         (group, where, heading, entries[group])

@@ -130,6 +130,10 @@ def load_drift(path: Path) -> dict[str, Any]:
     for index, change in enumerate(document["changes"]):
         if not isinstance(change, dict):
             raise core.ConfigError(f"drift change {index} must be an object")
+    dead = document.get("credentials_not_live", [])
+    if not isinstance(dead, list) or not all(isinstance(entry, dict) for entry in dead):
+        raise core.ConfigError(
+            f"drift report {path} has a 'credentials_not_live' that is not a list of objects")
     counts = [(key, document[key]) for key in DRIFT_COUNTS if key in document]
     counts += [(f"{side}.{key}", document[side][key]) for side in ("baseline", "current")
                for key in ("cells", "measured_cells") if key in document[side]]

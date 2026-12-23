@@ -57,6 +57,7 @@ SEVERITIES: tuple[str, ...] = ("info", "minor", "major", "critical", "blocker")
 DISCLOSURE_CHECK_NAMES: dict[str, str] = {
     "non_asserting_expectations": "VERIDOR-VACUOUS-001",
     "oracle_disclosures": "veridor.unproven_oracle",
+    "marker_probe_failed": "veridor.marker_probe_failed",
     "fabricated_credential_served": "veridor.fabricated_credential_served",
     "injection_disclosures": "veridor.injection_not_applied",
 }
@@ -103,7 +104,8 @@ def build(document: Mapping[str, Any], *, root: Path | None = None) -> list[dict
                 # Keyed like core._vacuous_fingerprint (check, identity, not
                 # the statuses), read defensively: a report must not crash on
                 # a key.
-                key = ("vacuous", str(entry.get("check_id")), str(entry.get("identity")))
+                key = ("vacuous", str(entry.get("check_id")), str(entry.get("identity")),
+                       *((str(entry.get("step_index")),) if "step_index" in entry else ()))
             else:
                 description = disclosure_text(group, where, entry)
                 key = (group, str(entry.get("source")), str(entry.get(where)),

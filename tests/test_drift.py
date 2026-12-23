@@ -458,12 +458,20 @@ class IncomparableCellTest(unittest.TestCase):
     measured cross-tenant read carrying the victim's marker.
     """
 
-    def _reseeded(self) -> dict:
+    def _reseeded(self, marker_scan: str = "absent") -> dict:
         return drift.compare(
             _matrix([_cell(specimen="seed-a", reach="refused", status=403)]),
             _matrix([_cell(specimen="seed-b", reach="reached", status=200,
-                           marker_scan="present", marker_owner="victim")]),
+                           marker_scan=marker_scan, marker_owner="victim")]),
         )
+
+    def test_the_victims_marker_is_reported_with_no_cell_to_compare(self) -> None:
+        """The leak in this class's docstring. It was counted as "2 cells not
+        compared" and nothing else, which asserted the census and hid the read."""
+        report = self._reseeded(marker_scan="present")
+        self.assertEqual(report["counts"], {drift.MARKER_APPEARED: 1})
+        self.assertEqual(report["incomparable_cells"], 2)
+        self.assertEqual(drift.exit_code(report, "opened"), 1)
 
     def test_a_cell_only_one_run_holds_is_counted(self) -> None:
         report = self._reseeded()

@@ -25,7 +25,7 @@ from pathlib import Path
 from typing import Any, Mapping, Sequence
 
 from veridor import gate as gate_policy
-from veridor.drift import headline_served, measured_in_both
+from veridor.drift import credentials_message, headline_served, measured_in_both
 from veridor.reports._common import (
     TARGET_VERDICTS,
     display_path,
@@ -430,6 +430,14 @@ def render_drift(document: Mapping[str, Any], *, max_bytes: int = MAX_BYTES) -> 
             f"**Not one cell was measured in both runs** ({comparable} appear in "
             "both). No drift policy can fire on this comparison, so under "
             "`--fail-on-drift` Veridor exits 3 rather than 0. It is not a pass.",
+            "",
+        ]
+    dead = [entry for entry in document.get("credentials_not_live") or ()
+            if isinstance(entry, Mapping)]
+    if dead:
+        head += [
+            f"**A credential was not shown to work:** {cell(credentials_message(dead), limit=4000)} "
+            "Under `--fail-on-drift` Veridor exits 3 rather than 0. It is not a pass.",
             "",
         ]
     if not changes and (document.get("incomparable_cells") or not comparable):

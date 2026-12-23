@@ -20,11 +20,12 @@ import secrets
 import signal
 import sys
 import tempfile
+import textwrap
 import threading
 import traceback
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, NoReturn, Sequence
+from typing import Any, Collection, NoReturn, Sequence
 
 from veridor import __version__
 from veridor.blastradius import (
@@ -33,11 +34,13 @@ from veridor.blastradius import (
     candidates_document,
     credential_bearing_identities,
     find_candidates,
+    marker_never_observed,
     peer_groups,
     promotion_stub,
     rank_candidates,
     render_blast_radius,
     render_candidates,
+    uniformly_unauthenticated_identities,
 )
 from veridor import gate as gate_policy
 from veridor import redaction, reports
@@ -55,6 +58,7 @@ from veridor.core import (
     execute_run,
     generate_marker,
     load_config,
+    loads_operator_json,
     persist_run,
     terminal_names,
     terminal_text,
@@ -67,6 +71,7 @@ from veridor.core import (
 # with and the `gate` object written into the run document are one computation.
 # These names are the ones this module always used; they are the same functions.
 from veridor.gate import (  # noqa: F401  (re-exported for callers of the old names)
+    _access_opened,
     _answered_probes,
     _assert_steps,
     _confirmed_findings,
@@ -77,6 +82,7 @@ from veridor.gate import (  # noqa: F401  (re-exported for callers of the old na
     _nothing_graded,
     _security_findings,
     _sequence_steps,
+    _served_unproven,
     _unanswered_count,
     _unauthenticated_identity_exit_code,
     _unproven_liveness,
@@ -613,8 +619,8 @@ def _parser() -> argparse.ArgumentParser:
         help=(
             "additionally exit 3 when any probe went unanswered -- a rate "
             "limit, a 5xx, a timeout -- when an expectation accepts both access "
-            "and denial, or when a denial counts as unproven in "
-            "liveness.unproven (see --no-prove-liveness). Those boundaries are "
+            "and denial, or when a denial, or a success that excludes a marker, "
+            "counts as unproven in liveness.unproven (see --no-prove-liveness). Those boundaries are "
             "unverified rather than verified, and a CI job reads an exit code, "
             "not a summary. A real finding always wins the exit code"
         ),
@@ -1158,6 +1164,8 @@ def _print_summary(result: dict) -> None:
             "expired or invalid -- check the VERIDOR_* variable that supplies it."
         )
     unproven = _unproven_liveness(result)
+    served_unproven = _served_unproven(unproven)
+    unproven = [entry for entry in unproven if entry not in served_unproven]
     if unproven:
         print(
             f"Unproven denials: {len(unproven)} expectation(s) held against a "
@@ -1190,6 +1198,18 @@ def _print_summary(result: dict) -> None:
             print(f"    {entry['remediation']}")
         if len(unproven) > _SUPPRESSED_LISTED:
             print(f"  ... and {len(unproven) - _SUPPRESSED_LISTED} more")
+    if served_unproven:
+        print(
+            f"Unproven successes: {len(served_unproven)} expectation(s) held against a "
+            "success without the excluded marker, and nothing shows the target "
+            "recognised the credential it answered."
+        )
+        for entry in served_unproven[:_SUPPRESSED_LISTED]:
+            print(f"  - {terminal_text(entry.get('where') or entry['check_id'])} / "
+                  f"{terminal_text(entry['identity'])}: {entry['statement']}")
+            print(f"    {entry['remediation']}")
+        if len(served_unproven) > _SUPPRESSED_LISTED:
+            print(f"  ... and {len(served_unproven) - _SUPPRESSED_LISTED} more")
     unchecked = (result.get("liveness") or {}).get("marker_uniqueness_not_checked")
     if unchecked:
         print(
@@ -1216,7 +1236,26 @@ def _print_summary(result: dict) -> None:
     # review, and `unchanged` reads as `resolved` to everybody who is
     # skimming. This cannot distinguish the two -- nothing can, they are the
     # same bytes -- so it states the fact and leaves the judgement.
-    suppressed = _security_findings(result.get("regression", {}).get("unchanged") or ())
+    opened = _access_opened(result)
+    if opened:
+        print(
+            f"  Access since the baseline: {len(opened)} finding(s) the baseline "
+            "recorded as a refusal, or could not grade, are ACCESS now. The id is the "
+            "same and the answer is not, so the baseline does not excuse them:"
+        )
+        for finding in opened[:_SUPPRESSED_LISTED]:
+            print(
+                f"    {terminal_text(finding.get('check_id'))} / "
+                f"{terminal_text(finding.get('identity'))} [{finding.get('id')}]"
+            )
+        if len(opened) > _SUPPRESSED_LISTED:
+            print(f"    ... and {len(opened) - _SUPPRESSED_LISTED} more")
+    opened_ids = {finding.get("id") for finding in opened}
+    suppressed = [
+        finding
+        for finding in _security_findings(result.get("regression", {}).get("unchanged") or ())
+        if finding.get("id") not in opened_ids
+    ]
     if suppressed:
         proved = _confirmed_findings(suppressed)
         print(
@@ -1840,7 +1879,7 @@ def _capsule(args: argparse.Namespace) -> int:
         _validate_destinations([("--output", output)], {_resolved(args.config)})
 
     try:
-        raw = json.loads(args.config.read_text(encoding="utf-8"))
+        raw = loads_operator_json(args.config.read_text(encoding="utf-8"))
     except (OSError, json.JSONDecodeError) as error:
         raise ConfigError(f"cannot read {args.config}: {error}") from error
 
@@ -2637,6 +2676,7 @@ def _map(args: argparse.Namespace) -> int:
         _specimen_advice(documents["matrix"]),
         _specimen_reachability_advice(documents["matrix"]),
         _baseline_quality_advice(documents["matrix"]),
+        _marker_advice(matrix),
     ):
         if advice:
             print()
@@ -2653,7 +2693,7 @@ def _map(args: argparse.Namespace) -> int:
 
     from veridor import drift as drift_module  # noqa: PLC0415
 
-    drift_code = _emit_drift(args, documents["matrix"], baseline, map_id)
+    drift_code = _emit_drift(args, documents["matrix"], baseline, map_id, credentialed)
     # A real difference outranks a coverage problem, exactly as a finding
     # outranks one in `run`. Kept in two variables rather than folded into one,
     # because the sentence below has to name the one that actually decided: a
@@ -2662,8 +2702,17 @@ def _map(args: argparse.Namespace) -> int:
     # 3 against an unreachable target and explained it as "you passed
     # --fail-on-drift 'none' and the matrix moved". No comparison had happened,
     # and 'none' cannot gate anything.
-    coverage_code = 0 if drift_code else _map_coverage_exit_code(
-        args, documents["matrix"]
+    coverage_code = 0 if drift_code else (
+        _map_coverage_exit_code(args, documents["matrix"])
+        or _map_credential_exit_code(
+            args,
+            # Against a baseline, drift says which credentials stopped working,
+            # and one it recorded drawing only 401 did not. One it does not
+            # know has nothing to be compared with.
+            [name for name in uniformly_unauthenticated_identities(matrix, credentialed)
+             if redaction.scrub(name) not in {
+                 cell.get("identity") for cell in redaction.scrub(baseline or {}).get("cells") or ()
+                 if isinstance(cell, dict) and isinstance(cell.get("identity"), str)}])
     )
     exit_code = drift_code or coverage_code
 
@@ -2675,9 +2724,10 @@ def _map(args: argparse.Namespace) -> int:
         print(
             f"  Exit {drift_code}: you passed --fail-on-drift "
             f"{quoted(args.fail_on_drift)}, and the comparison with the baseline "
-            "compared nothing -- no cell was measured in both runs, so the "
-            "policy could not have fired. The reason is on stderr, above. That "
-            "is not a pass."
+            "could not have caught what that policy looks for: it compared nothing "
+            "-- no cell was measured in both runs -- or a credential the baseline "
+            "was recorded with is no longer accepted. The reason is on stderr, "
+            "above. That is not a pass."
         )
     elif drift_code:
         print(
@@ -2695,6 +2745,41 @@ def _map(args: argparse.Namespace) -> int:
     # build is if the operator asked drift to gate it, or asked for a matrix
     # this run could not deliver. Both are opt-in; a candidate never is.
     return exit_code
+
+
+def _map_credential_exit_code(args: argparse.Namespace, dead: Sequence[str]) -> int:
+    """Say that a credential drew nothing but 401, and exit 3 on request.
+
+    An identity that is meant to be refused everywhere, by a target that says
+    401 for it, reads the same as an expired token, so this is a warning unless
+    ``--require-complete`` asked for every boundary to be measured -- the line
+    `run` draws for a denial it cannot tell from a dead credential. Drift draws
+    the stronger one, which needs no flag: see ``drift._credentials_not_live``.
+    """
+    if not dead:
+        return 0
+    names = ", ".join(quoted(name) for name in sorted(dead))
+    print(
+        f"veridor: every answer {names} drew was a 401, so nothing here shows the target "
+        "accepted the credential. As a baseline this matrix would record refusals an "
+        "expired token gets everywhere. Check the credential before you commit it.",
+        file=sys.stderr,
+    )
+    return 3 if getattr(args, "require_complete", False) else 0
+
+
+def _marker_advice(matrix: Any) -> str:
+    """Say it when the declared marker was in nobody's response, its owner's included."""
+    if not marker_never_observed(matrix):
+        return ""
+    return textwrap.fill(
+        f"!! {terminal_text(str(matrix.marker_owner))}'s MARKER WAS NEVER SEEN, not even in "
+        "its own responses. No response of another identity could have shown it, so the "
+        "strongest signals here -- marker_reach, and marker_appeared under --baseline -- "
+        "could not fire. Plant it in data this run reads as that identity, and check that "
+        "the identity is served it.",
+        width=78, initial_indent="  ", subsequent_indent="     ",
+    )
 
 
 #: Cells nobody could measure for a TRANSIENT reason. `skipped_mutating` and
@@ -2868,6 +2953,7 @@ def _emit_drift(
     current: dict[str, Any],
     baseline: dict[str, Any] | None,
     map_id: str,
+    credentialed: Collection[str] = (),
 ) -> int:
     """Compare this matrix with the baseline loaded before the run started.
 
@@ -2885,7 +2971,7 @@ def _emit_drift(
     if baseline is None:
         return 0
 
-    report = drift_module.compare(baseline, current)
+    report = drift_module.compare(baseline, current, credentialed=credentialed)
     print()
     print(drift_module.render(report))
     managed = args.output_dir / "drift" / f"{map_id}.json"
@@ -2902,7 +2988,13 @@ def _emit_drift(
         # exit 0 is what a login redirect that became a 200 printed before.
         print(f"veridor: {drift_module.redirect_served_message(served)}",
               file=sys.stderr)
+    if report["credentials_not_live"]:
+        print(f"veridor: {drift_module.credentials_message(report['credentials_not_live'])}",
+              file=sys.stderr)
     if policy_code != drift_module.EXIT_NOTHING_COMPARED:
+        return policy_code
+    if drift_module.measured_in_both(report) > 0:
+        # Compared, and still not a pass: the line above says for whom.
         return policy_code
     # A comparison that measured nothing is not a pass, and the policy alone
     # cannot say so: `opened` and `any` both gate on CHANGES between two
@@ -3029,11 +3121,13 @@ def _load_hooks(path: Path) -> list[Any]:
     from veridor import mutation  # noqa: PLC0415 -- see the module docstring
 
     try:
-        document = json.loads(path.read_text(encoding="utf-8"))
+        document = loads_operator_json(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ConfigError(f"hooks file not found: {path}") from exc
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"invalid JSON in {path}: {exc}") from exc
+    except ConfigError as exc:
+        raise ConfigError(f"in {path}, {exc}") from exc
 
     entries = document.get("hooks") if isinstance(document, dict) else document
     if not isinstance(entries, list) or not entries:

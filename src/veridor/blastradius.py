@@ -152,6 +152,7 @@ __all__ = [
     "credential_bearing_identities",
     "discovery_notes",
     "find_candidates",
+    "marker_never_observed",
     "peer_groups",
     "promotion_stub",
     "rank_candidates",
@@ -2437,6 +2438,19 @@ def unprobed_siblings(matrix: AccessMatrix) -> tuple[dict[str, Any], ...]:
 # ---------------------------------------------------------------------------
 
 
+def marker_never_observed(matrix: AccessMatrix) -> bool:
+    """Is a marker declared that this run did not see even where it belongs?
+
+    Then `marker_reach` here and `marker_appeared` in drift cannot fire. Its
+    owner being served it is the control for both, and an unplanted marker
+    read exactly like a clean map (measured). Seen in anybody's response, it is
+    live, whoever that was.
+    """
+    return matrix.marker_owner is not None and not any(
+        cell.marker_scan == "present" for cell in matrix.cells
+    )
+
+
 def discovery_notes(
     matrix: AccessMatrix,
     grouping: PeerGrouping,
@@ -2468,6 +2482,17 @@ def discovery_notes(
                 + ". Each is a shape measured to be correct behaviour far more often "
                 "than not; the matrix still records every observation behind them.",
                 reasons=dict(sorted(suppressions.items())),
+            )
+        )
+    if marker_never_observed(matrix):
+        notes.append(
+            _note(
+                "marker_never_observed",
+                f"{quoted(matrix.marker_owner)}'s marker was in none of its own responses, "
+                "so the marker_reach rule had nothing to find: no other identity's response "
+                "could have carried it. Plant it in data this run reads as "
+                f"{quoted(matrix.marker_owner)}, and check that identity is served it.",
+                identity=matrix.marker_owner,
             )
         )
     not_comparable = [

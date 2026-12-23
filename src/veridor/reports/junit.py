@@ -36,6 +36,7 @@ import xml.etree.ElementTree as ET
 from pathlib import Path
 from typing import Any, Mapping, Sequence
 
+from veridor import core
 from veridor.reports._common import (
     PASS_DISCLOSURE_LABELS,
     TARGET_VERDICTS,
@@ -154,11 +155,18 @@ def _disclosures(
                 else:
                     rest.append(line)
                 continue
+            if "sequence_id" in entry and is_int(entry.get("step_index")):
+                on_step.setdefault(
+                    (str(entry.get("sequence_id")), entry["step_index"]), []
+                ).append(note)
+                continue
             place((str(entry.get("check_id")), str(entry.get("identity"))), note, line)
     for entry in (document.get("liveness") or {}).get("unproven") or ():
         if not isinstance(entry, Mapping):
             continue
-        note = f"Unproven denial: {entry.get('statement')}"
+        label = ("Unproven success" if entry.get("control") in core.SERVED_UNPROVEN_CONTROLS
+                 else "Unproven denial")
+        note = f"{label}: {entry.get('statement')}"
         # A sequence step's entry carries its sequence id in check_id; keyed
         # like a check's it matched no case, or a check sharing that id.
         if "sequence_id" in entry and is_int(entry.get("step_index")):
@@ -168,7 +176,7 @@ def _disclosures(
             continue
         check, identity = str(entry.get("check_id")), str(entry.get("identity"))
         place((check, identity), note,
-              f"Unproven denial ({check} / {identity}): {entry.get('statement')}")
+              f"{label} ({check} / {identity}): {entry.get('statement')}")
     return on_probe, on_step, rest
 
 

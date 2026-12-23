@@ -64,6 +64,7 @@ from urllib.parse import parse_qsl, unquote_plus, urlsplit
 
 from veridor import __version__
 from veridor.core import (
+    SERVED_UNPROVEN_CONTROLS,
     _ENV_PATTERN,
     DECLARATION_SCOPE,
     EVIDENCE_GRADES,
@@ -1050,6 +1051,13 @@ def _unmeasured(
             gaps.append(
                 f"{quoted(entry.get('identity'))} received HTTP {quoted(entry.get('status'))}, "
                 + (
+                    "and nothing shows this target recognised the identity's "
+                    "credential: it answers an unknown one with a success, or the "
+                    "identity's marker_probe failed (a marker_probe on "
+                    f"{quoted(entry.get('identity'))} that observes its own marker "
+                    "would prove it live)"
+                    if entry.get("control") in SERVED_UNPROVEN_CONTROLS
+                    else
                     "and no credential Veridor fabricated was sent to compare "
                     "with, so that denial does not show this target recognised "
                     "the identity's credential"

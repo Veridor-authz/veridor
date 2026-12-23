@@ -40,6 +40,42 @@ caveat that the interface may still move.
 
 ### Fixed
 
+- **Seven ways a gate could exit 0 over a live cross-tenant read, a run that
+  never ended, and a warning `map` did not give.** Each was measured on 0.1.0
+  against a small server. A suite that passed on one of the first seven now
+  exits 1, 2 or 3 and says why, two of them only under `--require-complete`,
+  which the GitHub Action turns on.
+  - `map --fail-on-drift` with expired tokens. A dead token narrows access, and
+    every policy gates on access that widened. A credential the baseline shows
+    working and this run does not now exits 3, and is listed in
+    `credentials_not_live`.
+  - A new endpoint serving another identity's marker was reported only as
+    `operation_added`. It is `marker_appeared` now, as it is on a cell the
+    baseline could not measure.
+  - A credential written beside an identity's `headers` was ignored and the
+    identity probed anonymously. A key that names a credential is refused with
+    exit 2 when the identity sends none of its own, and a key spelled as a
+    request header is refused on any identity.
+  - A key repeated in the config or a hooks file replaced the first in silence.
+    It is refused with exit 2.
+  - On an API that denies with a `200`, an expired token satisfied
+    `excludes_marker`. That is listed in `liveness.unproven`, so
+    `--require-complete` exits 3. The fabricated credential's answer shows it. A
+    `POST` carries none, so there it takes an identity with no credential in the
+    same check, or a failed `marker_probe`, to show it. A failed `marker_probe`
+    is now printed; it was only in the run document.
+  - A denial accepted into the baseline that later became access was
+    "unchanged", because both have one finding id. `new` and `new+confirmed`
+    gate on it, and the run document lists it in `regression.access_opened`.
+  - A sequence assert step accepting both access and denial was not flagged as a
+    check's is. It is now, so `--require-complete` exits 3.
+  - `map` did not say when the declared marker was in no response at all, its
+    owner's included, so its strongest rule could not fire. It warns; the exit
+    code does not change.
+  - A target sending its response a byte at a time held `run` and `map` open for
+    ever: `timeout_seconds` bounds one wait and `--max-run-seconds` is read
+    between requests. A whole response now gets four times `timeout_seconds`.
+
 - **The release workflow's last step failed for 0.1.0.** `release.yml` posted
   the whole CHANGELOG section as the GitHub release's notes, and 0.1.0's
   section is about 223,000 characters. GitHub refuses a release body over
