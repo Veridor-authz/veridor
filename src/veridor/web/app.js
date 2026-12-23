@@ -744,6 +744,10 @@ function disclosureList(run) {
       (entry) => !served(entry)],
     ["oracle_disclosures", "Requests that served a fabricated credential", served],
     ["injection_disclosures", "Requests sent without a declared body field"],
+    // Recorded as marker_controls; only the ones that did not verify qualify
+    // a pass.
+    ["marker_controls", "Marker probes that failed",
+      (entry) => entry.state === "unverified"],
   ];
   const container = element("div", "disclosure-list");
   let rendered = 0;
@@ -757,9 +761,9 @@ function disclosureList(run) {
       const item = document.createElement("li");
       // An injection disclosure names a sequence step, a teardown entry or a
       // marker probe as often as a check, so it carries its own label.
-      const label = entry.where || entry.check_id;
+      const label = entry.where || entry.check_id || "marker_probe";
       item.append(element("span", "mono", `${label} · ${entry.identity}`));
-      item.append(element("span", "", ` ${entry.statement}`));
+      item.append(element("span", "", ` ${entry.statement || entry.reason}`));
       list.append(item);
     }
     container.append(list);
@@ -1236,6 +1240,16 @@ function renderDrift(fragment, drift) {
     : comparable - (drift.unmeasured_cells || 0) - redirected;
   const nothingMeasured = comparable > 0 && measuredInBoth <= 0;
   const notes = [];
+  const dead = Array.isArray(drift.credentials_not_live) ? drift.credentials_not_live : [];
+  if (dead.length) {
+    notes.push(
+      "NOT EVIDENCE THAT NOTHING OPENED: this run cannot show the target still accepts " +
+        `the credential of ${dead.map((entry) => entry?.identity).join(", ")}: ` +
+        dead.map((entry) => `${entry?.identity} was ${entry?.detail}`).join("; ") +
+        ". Under --fail-on-drift that exits 3, not 0. Renew the credential and re-run; if " +
+        "the access was removed on purpose, record a new baseline.",
+    );
+  }
   if (nothingMeasured) {
     notes.push(
       `NOT ONE CELL WAS MEASURED IN BOTH RUNS (${comparable} appear in both). ` +

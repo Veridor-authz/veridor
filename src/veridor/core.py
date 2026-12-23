@@ -25,7 +25,7 @@ import zlib
 from collections import Counter
 from datetime import UTC, datetime
 from pathlib import Path
-from typing import Any, Callable, Iterable, Mapping, NamedTuple, Sequence
+from typing import Any, Callable, Collection, Iterable, Mapping, NamedTuple, Sequence
 from urllib.error import HTTPError, URLError
 from urllib.parse import (
     SplitResult,
@@ -40,6 +40,7 @@ from urllib.parse import (
 )
 from urllib.request import (  # noqa: PLC2701 -- _parse_proxy: see _via_proxy
     AbstractHTTPHandler,
+    HTTPHandler,
     HTTPRedirectHandler,
     HTTPSHandler,
     OpenerDirector,
@@ -338,6 +339,88 @@ def _default_https_context() -> ssl.SSLContext:
     return context
 
 
+#: How long a response may take to arrive, as a multiple of the timeout. A
+#: socket timeout bounds one wait, not their sum: a target sending a byte every
+#: so often reset it for ever, and neither ``target.timeout_seconds`` nor
+#: `map`'s ``--max-run-seconds`` -- read between requests -- ever fired.
+REQUEST_DEADLINE_FACTOR: float = 4.0
+
+
+class RequestDeadlineExceeded(TimeoutError):
+    """The response was still arriving when its whole budget ran out."""
+
+
+class _DeadlineReader(io.RawIOBase):
+    """A response's socket stream in which every read also ends at ``deadline``."""
+
+    def __init__(self, raw: Any, sock: Any, timeout: float, deadline: float) -> None:
+        super().__init__()
+        self._raw = raw
+        self._sock = sock
+        self._timeout = timeout
+        self._deadline = deadline
+
+    def readable(self) -> bool:
+        return True
+
+    def readinto(self, buffer: Any) -> int | None:
+        left = self._deadline - time.monotonic()
+        if left <= 0:
+            raise RequestDeadlineExceeded("the response's time ran out")
+        self._sock.settimeout(min(self._timeout, left))
+        try:
+            return self._raw.readinto(buffer)
+        except TimeoutError as exc:
+            if time.monotonic() >= self._deadline:
+                raise RequestDeadlineExceeded("the response's time ran out") from exc
+            raise
+
+    def close(self) -> None:
+        if not self.closed:
+            self._raw.close()
+        super().close()
+
+
+class _BoundedRequest:
+    """Mixed into an ``http.client`` connection: its responses share one deadline.
+
+    The clock starts when the first response is waited for, not when connecting
+    does: looking a name up and trying its addresses in turn is already bounded,
+    and counting it cut off a healthy target behind dead addresses with a
+    message about a response that had never started. The response is built here
+    because ``HTTPResponse`` reads its status line and headers through the
+    same stream as its body, so one wrapper bounds all three -- and a proxy's
+    answer to CONNECT, which ``http.client`` reads the same way.
+    """
+
+    timeout: Any
+
+    _deadline: float | None = None
+
+    def response_class(self, sock: Any, *args: Any, **kwargs: Any) -> http.client.HTTPResponse:
+        response = http.client.HTTPResponse(sock, *args, **kwargs)
+        if isinstance(self.timeout, (int, float)):
+            if self._deadline is None:
+                self._deadline = time.monotonic() + REQUEST_DEADLINE_FACTOR * self.timeout
+            response.fp = io.BufferedReader(
+                _DeadlineReader(response.fp.detach(), sock, self.timeout, self._deadline)
+            )
+        return response
+
+
+class _BoundedHTTPConnection(_BoundedRequest, http.client.HTTPConnection):
+    pass
+
+
+class _BoundedHTTPSConnection(_BoundedRequest, http.client.HTTPSConnection):
+    pass
+
+
+class _BoundedHTTPHandler(HTTPHandler):
+    def http_open(self, req: Request) -> Any:
+        return self.do_open(_BoundedHTTPConnection, req)
+
+
 class _SharedContextHTTPSHandler(HTTPSHandler):
     """Every https:// request in the process through ONE context, built on the first.
 
@@ -365,7 +448,7 @@ class _SharedContextHTTPSHandler(HTTPSHandler):
         return self._context
 
     def https_open(self, req: Request) -> Any:
-        return self.do_open(http.client.HTTPSConnection, req, context=self.context())
+        return self.do_open(_BoundedHTTPSConnection, req, context=self.context())
 
 
 #: ``ProxyHandler({})`` replaces the one ``build_opener`` adds by default, which
@@ -380,7 +463,9 @@ class _SharedContextHTTPSHandler(HTTPSHandler):
 #: subclass passed to ``build_opener`` displaces it); tests build a fresh opener
 #: here to watch a context being built.
 def _build_opener() -> OpenerDirector:
-    return build_opener(ProxyHandler({}), _NoRedirectHandler, _SharedContextHTTPSHandler)
+    return build_opener(
+        ProxyHandler({}), _NoRedirectHandler, _BoundedHTTPHandler, _SharedContextHTTPSHandler
+    )
 
 
 _OPENER = _build_opener()
@@ -1130,6 +1215,118 @@ def _refuse_tls_keys(block: dict[str, Any], where: str) -> None:
         )
 
 
+#: Words that name a credential or a block of headers, as whole words of a key
+#: (``PRIVATE-TOKEN``, ``requestHeaders``, ``token_env``), so ``author`` and
+#: ``keyboard`` are notes. The second set is the same words run together.
+_CREDENTIAL_WORDS = frozenset({
+    "authorization", "authorisation", "auth", "authentication", "oauth", "token", "tokens",
+    "bearer", "jwt", "pat", "key", "keys", "secret", "password", "passwd", "pwd", "pass", "basic",
+    "cookie", "cookies", "sid", "jsessionid", "phpsessid", "credential", "credentials", "cred",
+    "creds", "header", "headers",
+})
+_CREDENTIAL_NAMES = frozenset({
+    "apikey", "apikeys", "apitoken", "authtoken", "authheader", "accesstoken", "refreshtoken",
+    "idtoken", "sessiontoken", "sessionid", "bearertoken", "accesskey", "secretkey",
+    "clientsecret", "basicauth",
+})
+
+
+#: Words of a header that says where a request goes, or which one it is, and
+#: not who sends it.
+_ROUTING_WORDS = frozenset({
+    "tenant", "org", "organization", "organisation", "request", "idempotency", "correlation",
+    "trace", "version",
+})
+
+
+def _key_words(key: str) -> set[str]:
+    return {word.lower() for word in re.findall(r"[A-Z]?[a-z]+|[A-Z]+(?![a-z])", key)}
+
+
+def _names_a_credential(key: str) -> bool:
+    return _normalized_key(key) in _CREDENTIAL_NAMES or bool(_key_words(key) & _CREDENTIAL_WORDS)
+
+
+def _sends_its_own_credential(identity: Mapping[str, Any], identities: Any) -> bool:
+    """A session, or a header that can say who this identity is.
+
+    Not a standard header, one that only routes, or one another identity sends
+    with the same value: a gateway key everybody shares names nobody.
+    """
+    if "session" in identity:
+        return True
+    headers = identity.get("headers")
+    if not isinstance(headers, Mapping):
+        return False
+    elsewhere = [
+        {str(name).lower(): value for name, value in other["headers"].items()}
+        for other in (identities.values() if isinstance(identities, Mapping) else ())
+        if other is not identity and isinstance(other, Mapping)
+        and isinstance(other.get("headers"), Mapping)
+    ]
+    return any(
+        isinstance(name, str)
+        and _credential_bearing_header(name)
+        and not _key_words(name) & _ROUTING_WORDS
+        and not any(other.get(name.lower()) == value for other in elsewhere)
+        for name, value in headers.items()
+    )
+
+
+def _reads_as_a_header(key: str) -> bool:
+    lowered = key.lower()
+    return lowered.startswith(("x-", "sec-")) or lowered in _CREDENTIAL_HEADERS
+
+
+def _refuse_misplaced_credentials(
+    identity: dict[str, Any], name: str, identities: Any = None
+) -> None:
+    """Refuse an identity's keys that name a credential or a request header.
+
+    A credential written beside ``headers`` instead of inside it was an
+    annotation, so it was dropped and the identity probed ANONYMOUSLY under its
+    own name: every denial declared for it matched, and a live cross-tenant
+    read exited 0 (measured). An identity with none of the real keys was
+    already refused; one that had a ``marker``, or an empty ``headers``, was not.
+
+    Beside a credential that IS sent, ``token`` or ``password`` is a note about
+    it, and only a key spelled as a request header is refused. So is ``"auth":
+    "none"`` on an anonymous identity, which says it has none.
+    """
+    def says_there_is_none(value: Any) -> bool:
+        return value is None or value is False or (
+            isinstance(value, str) and value.strip().lower() == "none")
+
+    sends = _sends_its_own_credential(identity, identities)
+    found = sorted(
+        key for key in set(identity) - _IDENTITY_KEYS
+        if not key.startswith("_")
+        and (_reads_as_a_header(key) or (
+            not sends and _names_a_credential(key) and not says_there_is_none(identity[key])))
+    )
+    if not found:
+        return
+    # A header line pasted whole ("X-Api-Key: <secret>") is a key too, so only
+    # what stands before its colon (or an equals sign) is printed.
+    shown = [re.split(r"[:=\s]", key, maxsplit=1)[0] for key in found]
+    header = next(
+        (label for key, label in zip(found, shown) if _reads_as_a_header(label) or "-" in label),
+        "Authorization",
+    )
+    consequence = (
+        "so it would not be sent"
+        if sends
+        else "so this identity would be probed without it, under its own name. If it is the "
+        "identity's credential, a denial would say nothing about the boundary"
+    )
+    raise ConfigError(
+        f"identity {quoted(name)} has {terminal_names(shown)} beside 'headers'. Veridor "
+        f"sends only what is inside 'headers', {consequence}. "
+        f'Write "headers": {{{json.dumps(terminal_text(header))}: "..."}}, or start the '
+        "key with '_' if it is an annotation."
+    )
+
+
 def _refuse_sequence_tls_keys(sequences: Any) -> None:
     """:func:`_refuse_tls_keys` on every container a sequence holds settings in.
 
@@ -1270,6 +1467,36 @@ def _refuse_near_miss_root_keys(config: dict[str, Any]) -> None:
         )
 
 
+def _refuse_duplicate_keys(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """``json.loads``' ``object_pairs_hook``: an object that repeats a key is refused.
+
+    JSON keeps the last of two equal keys and says nothing. In a file whose
+    keys are identities and rules, the first one is a rule that was written,
+    reviewed and never applied: a second ``"attacker"`` in an ``expect`` block
+    replaced the denial it was declared beside, and a live cross-tenant read
+    exited 0 (measured). A ``_`` key holding text is an annotation nothing
+    reads, so repeating one drops nothing and stays allowed. One holding an
+    object may be a name (an identity in ``expect``, a capture), so it is not.
+    """
+    found: dict[str, Any] = {}
+    for key, value in pairs:
+        if key in found and not (
+            key.startswith("_") and isinstance(value, str) and isinstance(found[key], str)
+        ):
+            raise ConfigError(
+                f"the key {quoted(re.split('[:=]', key, maxsplit=1)[0])} appears more than once in the same object. JSON "
+                "keeps only the last one, so everything written under the first would "
+                "be dropped. Merge them, or remove one."
+            )
+        found[key] = value
+    return found
+
+
+def loads_operator_json(text: str) -> Any:
+    """Parse a file the operator writes by hand; see :func:`_refuse_duplicate_keys`."""
+    return json.loads(text, object_pairs_hook=_refuse_duplicate_keys)
+
+
 def load_config(
     path: Path,
     base_url: str | None = None,
@@ -1294,11 +1521,13 @@ def load_config(
     different mistake and still worth refusing.
     """
     try:
-        raw = json.loads(path.read_text(encoding="utf-8"))
+        raw = loads_operator_json(path.read_text(encoding="utf-8"))
     except FileNotFoundError as exc:
         raise ConfigError(f"configuration not found: {path}") from exc
     except (UnicodeError, json.JSONDecodeError) as exc:
         raise ConfigError(f"invalid JSON in {path}: {exc}") from exc
+    except ConfigError as exc:
+        raise ConfigError(f"in {path}, {exc}") from exc
     except RecursionError as exc:
         # json.loads recurses per nesting level, so a deeply nested document
         # blows the stack inside the decoder rather than raising
@@ -1462,6 +1691,7 @@ def load_config(
                 "be probed anonymously under its own name. Declare "
                 '"headers": {} if it is genuinely meant to be anonymous.'
             )
+        _refuse_misplaced_credentials(identity, name, identities)
         if "marker" in identity:
             markers[name] = validate_marker(
                 identity["marker"], f"identity {quoted(name)} marker"
@@ -2004,6 +2234,14 @@ def _transport_remediation(error: str, target: Mapping[str, Any]) -> str:
             "the body stalled for longer than target.timeout_seconds "
             f"({configured}s). If the target sends large or slow bodies, raise "
             "that value and re-run."
+        )
+    if lowered.startswith("the response did not finish within"):
+        return (
+            f"A whole response gets {REQUEST_DEADLINE_FACTOR:g} times "
+            f"target.timeout_seconds ({configured}s), however steadily the response "
+            "arrives. An endpoint that streams for ever (server-sent events, a long "
+            "poll) cannot be probed; if this one is only slow, raise that value and "
+            "re-run."
         )
     if "timed out" in lowered or "timeout" in lowered:
         return (
@@ -2860,6 +3098,8 @@ def _timeout_phase(exc: BaseException, *, response_started: bool) -> str | None:
     reason = exc.reason if isinstance(exc, URLError) else exc
     if not isinstance(reason, TimeoutError):
         return None
+    if isinstance(reason, RequestDeadlineExceeded):
+        return "deadline"
     if response_started:
         return "body"
     if not isinstance(exc, URLError):
@@ -2896,6 +3136,12 @@ def _transport_error(exc: BaseException, timeout: float, *, response_started: bo
         return (
             "timed out reading the response body: the status line and headers "
             f"arrived, but the body stalled for longer than {seconds}"
+        )
+    if phase == "deadline":
+        return (
+            "the response did not finish within "
+            f"{REQUEST_DEADLINE_FACTOR * timeout:g}s: it was still arriving, a little "
+            "at a time, when its time ran out"
         )
     if phase == "before_response":
         return (
@@ -3852,9 +4098,13 @@ def _sham_credential_headers(names: Iterable[str], token: str) -> dict[str, str]
 
 
 def _liveness_scan_markers(
-    config: Mapping[str, Any],
+    config: Mapping[str, Any], *, own: bool = False
 ) -> dict[tuple[str, str], dict[str, str]]:
     """Every owner's marker a sham on each request must be scanned for.
+
+    An identity expected to receive its OWN marker is one too: that proves its
+    credential only if a caller nobody knows does not receive it
+    (:func:`_own_marker_proofs`).
 
     Collected from EVERY excludes_marker on the request, not one per request.
     A dict keyed by (method, path) where the last check won let a later
@@ -3867,12 +4117,16 @@ def _liveness_scan_markers(
     identities = config.get("identities") or {}
     markers: dict[tuple[str, str], dict[str, str]] = {}
     for check in config.get("checks") or ():
-        for expectation in (check.get("expect") or {}).values():
+        for name, expectation in (check.get("expect") or {}).items():
             owner = (
                 expectation.get("excludes_marker")
                 if isinstance(expectation, Mapping)
                 else None
             )
+            if own and isinstance(expectation, Mapping) and (
+                expectation.get("contains_marker") == name
+            ):
+                owner = name
             if not isinstance(owner, str):
                 continue
             identity = identities.get(owner)
@@ -3935,11 +4189,15 @@ _UNPROVEN_WHEN = (
 )
 
 
-def _identities_needing_proof(config: Mapping[str, Any]) -> set[str]:
-    """Identities that present a credential and are asserted denied somewhere.
+def _identities_needing_proof(
+    config: Mapping[str, Any], *, denials_only: bool = False
+) -> set[str]:
+    """Identities that present a credential and are asserted denied somewhere,
+    or served without another identity's marker.
 
-    Their denials count as unproven unless a 2xx on a discriminating request
-    or a marker_probe proves the credential live. Socket-free.
+    Either counts as unproven unless a 2xx on a discriminating request or a
+    marker_probe proves the credential live (the second only on a target that
+    serves an unknown caller, :func:`_served_unproven_control`). Socket-free.
     """
     identities = config.get("identities") or {}
     named = {
@@ -3947,6 +4205,8 @@ def _identities_needing_proof(config: Mapping[str, Any]) -> set[str]:
         for check in config.get("checks") or ()
         for name, expectation in (check.get("expect") or {}).items()
         if _denial_only(expectation)
+        or (not denials_only and _accepts_service(expectation)
+            and expectation.get("excludes_marker"))
     } | {
         step.get("as")
         for sequence in config.get("sequences") or ()
@@ -4010,7 +4270,8 @@ def plan_liveness_reasons(
     marker -- graded a build id served to everyone LEAK-001 ``confirmed``.
 
     ``proves_live``: an identity whose denials need proof of life expects a
-    2xx here. That 2xx proves its credential live only when something on the
+    2xx here, or one served without another's marker does and no sham is
+    planned here yet. That 2xx proves its credential live only when something on the
     same request was refused -- the sham, or an identity with no credential --
     so the sham is what turns "it was served" into proof. Not planned where
     the check already asks an identity with no credential to be refused. It
@@ -4022,6 +4283,7 @@ def plan_liveness_reasons(
     """
     identities = config.get("identities") or {}
     needing_proof = _identities_needing_proof(config)
+    denied = _identities_needing_proof(config, denials_only=True)
     planned: dict[tuple[str, str], set[str]] = {}
     for check in config.get("checks") or ():
         request = check.get("request") or {}
@@ -4044,7 +4306,8 @@ def plan_liveness_reasons(
             for name, expectation in expect.items()
         )
         if not anonymous_refusal and any(
-            name in needing_proof and _accepts_service(expectation)
+            _accepts_service(expectation)
+            and (name in denied or (name in needing_proof and not reasons))
             for name, expectation in expect.items()
         ):
             reasons.add("proves_live")
@@ -4469,7 +4732,7 @@ def _execute_liveness_controls(
     # Which markers each control scans for. A control that does not scan cannot
     # answer the second question it exists to answer: is this marker unique to
     # the owner's data, or does it come back to anybody who asks?
-    markers = _liveness_scan_markers(config)
+    markers = _liveness_scan_markers(config, own=True)
     for method, path in plan_liveness_controls(config):
         if pace is not None:
             pace()
@@ -4743,6 +5006,210 @@ def _liveness_unproven(
     # A different answer proves the identity's credential was recognised only
     # when the sham's own answer came from the authorization layer.
     return not _tells_a_credential_apart(sham_status)
+
+
+#: ``control`` on a ``liveness.unproven`` entry whose expectation accepts a
+#: SUCCESS: the fabricated credential was served on the same request, or there
+#: was no such answer to compare and the identity's own marker_probe failed.
+CONTROL_SERVED = "control_served"
+MARKER_PROBE_FAILED = "marker_probe_failed"
+SERVED_UNPROVEN_CONTROLS: frozenset[str] = frozenset({CONTROL_SERVED, MARKER_PROBE_FAILED})
+
+
+def _served_unproven_control(
+    expectation: Any,
+    status: Any,
+    control: Mapping[str, Any] | None,
+    marker_control: Mapping[str, Any] | None,
+    anonymous: Any = None,
+) -> str | None:
+    """Why a success without the excluded marker shows nothing about the caller, or None.
+
+    An API that denies with a 200 and an error body -- GraphQL, many RPC
+    services -- answers a dead token the way it answers an attacker it refuses.
+    ``{"status": [200], "excludes_marker": "owner"}`` then holds for both, and
+    the liveness rule read only expectations that accept nothing but denials:
+    a live leak exited 0 under --require-complete once the attacker's token
+    had expired (measured).
+
+    The fabricated credential decides. Served too, the target answers callers
+    it does not know with a success. Refused, this identity's success shows the
+    target knew it, which is why an ordinary REST suite is not questioned.
+    With no such answer (a POST, a failed request, a 400 to its shape, a rate
+    limit) ``anonymous`` stands in: the
+    status an identity with no credential drew on the same check. Without that
+    either, a success proves nothing in either direction, and only the
+    identity's own failed marker_probe raises it.
+    """
+    if (
+        not isinstance(expectation, Mapping)
+        or not expectation.get("excludes_marker")
+        or not _target_served(status)
+    ):
+        return None
+    if control is not None and not control.get("error"):
+        sham = (control.get("response") or {}).get("status")
+        if _target_served(sham):
+            return CONTROL_SERVED
+        if _refused(sham):
+            return None
+    if _target_served(anonymous):
+        return CONTROL_SERVED
+    if marker_control is not None and marker_control.get("state") != "verified":
+        return MARKER_PROBE_FAILED
+    return None
+
+
+def _served_unproven_entry(
+    identity: str,
+    owner: str,
+    status: Any,
+    where: str,
+    control: str,
+    marker_control: Mapping[str, Any] | None,
+    caller: str = "A credential Veridor fabricated",
+) -> dict[str, Any]:
+    """The part of a ``liveness.unproven`` entry a check and a step share."""
+    failed = marker_control is not None and marker_control.get("state") != "verified"
+    why = (
+        f"{caller} was answered with a success there too, "
+        "so this target does not refuse a caller it does not know"
+        if control == CONTROL_SERVED
+        else "No fabricated credential's answer was there to compare with"
+    )
+    if failed:
+        why += f", and {marker_control.get('reason')}"
+    return {
+        "identity": identity,
+        "status": status,
+        "control": control,
+        "statement": (
+            f"{quoted(identity)} received HTTP {status} without {quoted(owner)}'s marker on "
+            f"{where}. {why}. Nothing here shows the target recognised "
+            f"{quoted(identity)}'s credential, and an expired or mistyped one would "
+            "have matched the same way."
+        ),
+        "remediation": (
+            f"{quoted(identity)}'s marker_probe did not observe its marker: fix the "
+            "credential, or plant the marker where the marker_probe reads."
+            if failed
+            else f"Give {quoted(identity)} a marker and a marker_probe naming something "
+            "it SHOULD be served, or a check where it is served its own marker. "
+            "Either proves the credential live and this disclosure disappears."
+        ),
+    }
+
+
+def _sequence_served_unproven(
+    config: Mapping[str, Any],
+    sequence_records: Iterable[Mapping[str, Any]],
+    marker_controls: Mapping[str, Mapping[str, Any]],
+) -> list[dict[str, Any]]:
+    """The same for a sequence's assert steps, where no fabricated credential is
+    ever sent, so only a failed marker_probe can raise it."""
+    records = {record.get("sequence_id"): record for record in sequence_records}
+    entries: list[dict[str, Any]] = []
+    for sequence in config.get("sequences") or ():
+        record = records.get(sequence.get("id")) or {}
+        steps = {step.get("index"): step for step in record.get("steps") or ()}
+        for index, declared in enumerate(sequence.get("steps") or ()):
+            step = steps.get(index)
+            if (
+                declared.get("role") != "assert"
+                or step is None
+                or step.get("state") != "matched"
+                or step.get("error")
+            ):
+                continue
+            identity, expect = declared["as"], declared.get("expect") or {}
+            status = (step.get("response") or {}).get("status")
+            marker_control = marker_controls.get(identity)
+            control = _served_unproven_control(expect, status, None, marker_control)
+            if control is None:
+                continue
+            where = f"sequence {sequence['id']} step {index}"
+            entries.append({
+                "check_id": sequence["id"],
+                "check_name": record.get("name") or sequence["id"],
+                "sequence_id": sequence["id"],
+                "step_index": index,
+                "where": where,
+                "expected_statuses": list(expect.get("status") or ()),
+                **_served_unproven_entry(
+                    identity, expect["excludes_marker"], status, where, control, marker_control),
+            })
+    return entries
+
+
+def _own_marker_proofs(
+    config: Mapping[str, Any],
+    probes: Iterable[Mapping[str, Any]],
+    liveness: Mapping[tuple[str, str], Mapping[str, Any]] | None,
+    credentialed: Collection[str],
+) -> list[tuple[str, tuple[Any, ...]]]:
+    """``(identity, request)`` for each check that shows a credential live although
+    its target may refuse nobody with a refusal status.
+
+    Three do, each against what a caller the target does not know drew on the
+    same request -- the fabricated credential, or an identity with none:
+
+    * the identity was served its OWN marker, which is what a marker_probe looks
+      for, and the stranger was not: a public profile page shows it to anybody;
+    * it was served where the stranger was redirected, as a login wall does;
+    * it drew a refusal other than 401 and the fabricated credential drew a
+      different answer. A 401 is what a gateway says to an expired token while
+      it says 403 to a malformed one.
+
+    They settle only the entries :func:`_served_unproven_control` raises; what
+    proves a denial is unchanged.
+    """
+    checks = {check["id"]: check for check in config.get("checks") or ()}
+    answered = [
+        (checks[probe["check_id"]], probe["identity"], probe.get("response") or {})
+        for probe in probes
+        if probe.get("check_id") in checks and not probe.get("error")
+        and isinstance(probe.get("identity"), str)
+    ]
+    strangers: dict[tuple[str, str], list[tuple[Any, Mapping[str, Any]]]] = {}
+    for check, identity, response in answered:
+        if identity not in credentialed:
+            sought = (check["expect"].get(identity) or {}).get("contains_marker")
+            strangers.setdefault(_liveness_key(check), []).append((sought, response))
+    proofs: list[tuple[str, tuple[Any, ...]]] = []
+    for check, identity, response in answered:
+        if identity not in credentialed:
+            continue
+        control = (liveness or {}).get(_liveness_key(check)) or {}
+        sham = None if control.get("error") else (control.get("response") or {}).get("status")
+        shown = (control.get("marker_scans") or {}).get(identity)
+        unknown = strangers.get(_liveness_key(check), [])
+        statuses = [sham, *(other.get("status") for _sought, other in unknown)]
+        own = (
+            (check["expect"].get(identity) or {}).get("contains_marker") == identity
+            and response.get("marker_scan") == "present"
+            and not response.get("from_cache")
+            and shown != "present"
+            and not any(
+                _target_served(other.get("status"))
+                and (other.get("marker_scan") == "present" if sought == identity
+                     else shown != "absent")
+                for sought, other in unknown
+            )
+        )
+        behind_a_login = (
+            _target_served(response.get("status"))
+            and any(isinstance(status, int) and 300 <= status <= 399 for status in statuses)
+            and not any(_target_served(status) for status in statuses)
+        )
+        told_apart = (
+            _refused(response.get("status"))
+            and response.get("status") != 401
+            and sham != response.get("status")
+            and _tells_a_credential_apart(sham)
+        )
+        if own or behind_a_login or told_apart:
+            proofs.append((identity, ("check", check["id"])))
+    return proofs
 
 
 #: Why an excludes_marker request's marker was never compared with a
@@ -5972,6 +6439,41 @@ def _grade_check(
                 }
             )
 
+        elif (
+            liveness is not None
+            and liveness_unproven is not None
+            and identity in credentialed
+            and identity not in live_credentials
+        ):
+            control = liveness.get(_liveness_key(check))
+            sham_status = (
+                (control.get("response") or {}).get("status")
+                if control is not None and not control.get("error") else None
+            )
+            anonymous = next((
+                (other.get("response") or {}).get("status")
+                for name, other in probes.items()
+                if name not in credentialed and not other.get("error")
+                and _target_served((other.get("response") or {}).get("status"))
+            ), None)
+            reason = _served_unproven_control(
+                expectation, actual_status, control, marker_controls.get(identity), anonymous
+            )
+            if reason is not None:
+                liveness_unproven.append({
+                    "check_id": check["id"],
+                    "check_name": check_name,
+                    "expected_statuses": list(expected_statuses),
+                    **({"control_status": sham_status
+                        if _target_served(sham_status) else anonymous}
+                       if reason == CONTROL_SERVED else {}),
+                    **_served_unproven_entry(
+                        identity, excludes, actual_status, "this request", reason,
+                        marker_controls.get(identity),
+                        **({} if _target_served(sham_status)
+                           else {"caller": "An identity with no credential"})),
+                })
+
         # Nothing to report: the status matched and the oracle held, so this
         # probe PASSED. Only now is it true that an absence was licensed by the
         # weaker control -- which is what the disclosure says.
@@ -6137,7 +6639,7 @@ def validate_run(result: Any, *, source: str = "run") -> dict[str, Any]:
         ("probes", list), ("summary", dict), ("regression", dict),
         ("liveness", dict), ("sequences", list),
         ("non_asserting_expectations", list), ("gate", dict),
-        ("injection_disclosures", list),
+        ("injection_disclosures", list), ("marker_controls", list),
         ("target_wait", dict), ("capsule", dict),
     ):
         if field in result and not isinstance(result[field], expected):
@@ -6147,6 +6649,7 @@ def validate_run(result: Any, *, source: str = "run") -> dict[str, Any]:
             )
     for field in (
         "probes", "sequences", "non_asserting_expectations", "injection_disclosures",
+        "marker_controls",
     ):
         for index, entry in enumerate(result.get(field) or ()):
             if not isinstance(entry, dict):
@@ -6222,7 +6725,7 @@ def _validate_nested_run_fields(result: dict[str, Any]) -> None:
     unproven = (result.get("liveness") or {}).get("unproven")
     if unproven is not None:
         _require_list_of(unproven, dict, "liveness.unproven")
-    for key in ("new", "unchanged", "resolved"):
+    for key in ("new", "unchanged", "resolved", "access_opened"):
         entries = (result.get("regression") or {}).get(key)
         if entries is not None:
             _require_list_of(entries, dict, f"regression.{key}")
@@ -6379,6 +6882,27 @@ def _is_escalation(current_grade: str, baseline_grade: str) -> bool:
     )
 
 
+def _access_opened(current: Mapping[str, Any], baseline: Mapping[str, Any]) -> bool:
+    """Was this finding something else in the baseline, and is it access now?
+
+    A finding's id covers the check, the identity and the expected statuses,
+    not what the target answered, so a refusal with the wrong status and a
+    served record share one. Baselining the first absorbed the second: 404
+    where 403 was declared, accepted, then 200 for the same probe, reported as
+    "1 unchanged" with exit 0 (measured). The id stays as it is, because it is
+    what makes a baseline work; the verdicts are compared instead.
+    """
+    if current.get("verdict") != "vulnerable":
+        return False
+    before = baseline.get("verdict")
+    if before is not None:
+        return before != "vulnerable"
+    # A baseline written by hand, or trimmed, may carry no verdict.
+    evidence = baseline.get("evidence")
+    status = evidence.get("actual_status") if isinstance(evidence, Mapping) else None
+    return isinstance(status, int) and not _target_served(status)
+
+
 #: Verdicts that are a statement about the TARGET rather than about the run.
 #: `cli._TARGET_VERDICTS` is the same set for the same reason; this module owns
 #: the document, so the document's own status is derived here.
@@ -6414,6 +6938,10 @@ def _compare_findings(
     current_ids = set(current_by_id)
     baseline_ids = set(baseline_by_id)
     unchanged_ids = sorted(current_ids & baseline_ids)
+    opened = [
+        item for item in unchanged_ids
+        if _access_opened(current_by_id[item], baseline_by_id[item])
+    ]
     return {
         "baseline_run_id": baseline.get("run_id") if baseline else None,
         # The bytes this comparison was made against. Not a signature and not
@@ -6431,11 +6959,14 @@ def _compare_findings(
         "escalated": [
             current_by_id[item]
             for item in unchanged_ids
-            if _is_escalation(
+            if item in opened or _is_escalation(
                 current_by_id[item].get("evidence_grade", "ungraded"),
                 baseline_by_id[item].get("evidence_grade", "ungraded"),
             )
         ],
+        # The part of 'escalated' every policy but `confirmed` and `none` gates
+        # on. Omitted when empty, so an ordinary diff reads as it always has.
+        **({"access_opened": [current_by_id[item] for item in opened]} if opened else {}),
     }
 
 
@@ -6474,6 +7005,34 @@ def _non_asserting_expectations(config: dict[str, Any]) -> list[dict[str, Any]]:
                         f"check {quoted(check['id'])} accepts both access and denial, so "
                         "it asserts nothing about the boundary; it matches "
                         "whatever the target does"
+                    ),
+                }
+            )
+    # A sequence's assert steps too. Only checks were read, so a step accepting
+    # [200, 403] passed over a live cross-tenant read with nothing said, and
+    # exited 0 under --require-complete (measured). A setup step asserts
+    # nothing about a boundary, so what it accepts is its own business.
+    for sequence in config.get("sequences") or ():
+        for index, step in enumerate(sequence.get("steps") or ()):
+            if step.get("role") != "assert":
+                continue
+            statuses = (step.get("expect") or {}).get("status")
+            if not isinstance(statuses, list) or classify_expectation(statuses) != "permissive":
+                continue
+            where = f"sequence {quoted(sequence['id'])} step {index}"
+            flagged.append(
+                {
+                    "check_id": sequence["id"],
+                    "sequence_id": sequence["id"],
+                    "step_index": index,
+                    "where": where,
+                    "identity": step["as"],
+                    "statuses": list(statuses),
+                    "classification": "permissive",
+                    "statement": (
+                        f"expectation {list(statuses)} for identity {quoted(step['as'])} on "
+                        f"{where} accepts both access and denial, so it asserts nothing "
+                        "about the boundary; it matches whatever the target does"
                     ),
                 }
             )
@@ -6889,7 +7448,7 @@ def execute_run(
             f"{_UNPROVEN_WHEN}.",
             file=sys.stderr,
         )
-    elif _planned_liveness and prove_liveness:
+    elif _planned_liveness and prove_liveness and _sham_header_names(config):
         print(
             f"veridor: liveness controls -- {len(_planned_liveness)} extra "
             "request(s) carrying a credential Veridor fabricated, one per GET, "
@@ -7163,7 +7722,7 @@ def execute_run(
             _sequence_liveness
             + _replaced_cookie_sequence_steps(config, replaced),
             sequence_records,
-        )
+        ) + _sequence_served_unproven(config, sequence_records, marker_controls)
         # (identity, session epoch) for every piece of evidence that a
         # credential was live when it was sent. See sent_under above.
         proofs = {(name, sent_under(name, ("marker",))) for name in live_credentials} | {
@@ -7171,6 +7730,20 @@ def execute_run(
             for identity, request in _served_where_refused(
                 config, probes, liveness_controls, sequence_records, credentialed
             )
+        }
+
+        # An entry about a SUCCESS asks whether this identity's credential works
+        # at all, so proof from anywhere in the run settles it: for a session,
+        # under any of its logins and any value of its cookie. A framework that
+        # re-issues the cookie on every response never sends one value twice.
+        # A DENIAL drawn after the session was swapped is still judged by the
+        # value it was drawn under, below.
+        credential_works = {name for name, _epoch in proofs} | {
+            identity for identity, _request in _own_marker_proofs(
+                config, probes, liveness_controls, credentialed)
+        } | {
+            name for name, control in marker_controls.items()
+            if control.get("state") == "verified"
         }
 
         def denied_by(entry: Mapping[str, Any]) -> tuple[Any, ...]:
@@ -7187,7 +7760,9 @@ def execute_run(
             entry
             for entry in liveness_unproven
             if not (
-                (entry["identity"], denied_under(entry)) in proofs
+                entry["identity"] in credential_works
+                if entry.get("control") in SERVED_UNPROVEN_CONTROLS
+                else (entry["identity"], denied_under(entry)) in proofs
                 and (
                     entry["identity"] not in relogged
                     or _proven_under_same_login(
@@ -7197,6 +7772,8 @@ def execute_run(
             )
         ]
         for entry in liveness_unproven:
+            if entry.get("control") in SERVED_UNPROVEN_CONTROLS:
+                continue
             if replaced(entry["identity"], denied_by(entry)):
                 # Whatever proved this session -- its login, its marker_probe,
                 # an earlier 2xx -- proved the value the target has since
@@ -7543,7 +8120,11 @@ def _vacuous_fingerprint(entry: Mapping[str, Any]) -> str:
     """
     digest = hashlib.sha256(
         "\x1f".join(
-            ("vacuous", str(entry["check_id"]), str(entry["identity"]))
+            (
+                "vacuous", str(entry["check_id"]), str(entry["identity"]),
+                # One identity can take several steps of a sequence.
+                *((str(entry["step_index"]),) if "step_index" in entry else ()),
+            )
         ).encode("utf-8")
     )
     return digest.hexdigest()[:20]
@@ -7941,6 +8522,15 @@ def to_sarif(result: dict[str, Any]) -> dict[str, Any]:
                             ]
                         }
                         if result.get("non_asserting_expectations")
+                        else {}
+                    ),
+                    **(
+                        {"failedMarkerProbes": failed_probes}
+                        if (failed_probes := [
+                            {"identity": control.get("identity"), "reason": control.get("reason")}
+                            for control in result.get("marker_controls") or ()
+                            if control.get("state") == "unverified"
+                        ])
                         else {}
                     ),
                     **(

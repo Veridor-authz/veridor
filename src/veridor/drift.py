@@ -35,7 +35,7 @@ from __future__ import annotations
 import json
 import textwrap
 from pathlib import Path
-from typing import Any, Mapping
+from typing import Any, Collection, Mapping, Sequence
 
 from veridor import redaction
 from veridor.core import ConfigError
@@ -201,6 +201,22 @@ def observed(cell: dict[str, Any]) -> bool:
     return cell.get("reach") != REACH_UNKNOWN and not _is_redirect(cell)
 
 
+def _carries_anothers_marker(cell: dict[str, Any], key: tuple[str, str, str]) -> bool:
+    owner = cell.get("marker_owner")
+    return (cell.get("marker_scan") == "present" and isinstance(owner, str)
+            and bool(owner) and owner != key[1])
+
+
+def _marker_appeared(
+    key: tuple[str, str, str], was: dict[str, Any] | None, now: dict[str, Any], why: str
+) -> dict[str, Any]:
+    """:data:`MARKER_APPEARED` on a cell with no baseline measurement to compare."""
+    return _change(
+        MARKER_APPEARED, key, was.get("marker_scan") if was else "no such cell", "present",
+        f"this response carries {quoted(now.get('marker_owner'))}'s planted marker, and {why}. "
+        "Whether access changed is not known; that the data is in this response is")
+
+
 def _key(cell: dict[str, Any]) -> tuple[str, str, str]:
     return (
         str(cell.get("operation")),
@@ -241,8 +257,151 @@ def _change(kind: str, key: tuple[str, str, str], before: Any, after: Any, note:
     return entry
 
 
-def compare(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]:
+#: The redirects a login wall sends. Not 301 or 308, which move a URL for
+#: everybody: a trailing slash is not an expired session.
+_LOGIN_REDIRECTS = frozenset({302, 303, 307})
+
+
+def _credentials_not_live(
+    before: Mapping[tuple[str, str, str], dict[str, Any]],
+    after: Mapping[tuple[str, str, str], dict[str, Any]],
+    credentialed: Collection[str],
+) -> list[dict[str, Any]]:
+    """Identities the baseline shows the target recognising, and this run does not.
+
+    Every policy gates on access that WIDENED, and a dead token only ever
+    narrows it: with CI's tokens expired, `--fail-on-drift opened` exited 0
+    against a live cross-tenant read, below a line of its own report saying
+    the target never accepted the credential (measured). Two signs, each read
+    against the baseline, because one run alone cannot tell a token that died
+    from an identity that is meant to be refused:
+
+    * it was served somewhere, and is served nowhere now;
+    * it was served, or refused as a caller the target knew (anything but a
+      401), and now draws there what an unknown caller draws: a 401, a redirect
+      to a login page, or the answer an identity with no credential gets.
+
+    Being served proves nothing where a caller the target does not know is
+    served too. An identity with no credential on the same cell says whether it
+    is; so does another identity refused there. With neither, a cell everybody
+    reached may be `/health` or `/me`, and which one is read from the rest: it
+    counts as proof unless some cell shows the second sign and none shows a
+    refusal only a known caller gets.
+
+    A cell this run could not measure is no sign: a rate limit is not an
+    expiry. An identity whose only served cell was closed on purpose, with a
+    403, is flagged too: some gateways say 403 to an expired token, so the two
+    read the same here, and the message says what to do in either case.
+    """
+    def by_request(side: Mapping[tuple[str, str, str], dict[str, Any]]) -> dict[
+        tuple[str, str], tuple[list[tuple[str, dict[str, Any]]], list[dict[str, Any]]]
+    ]:
+        """Measured cells of each request: (credentialed, with no credential)."""
+        grouped: dict[tuple[str, str], Any] = {}
+        for (operation, name, specimen), cell in side.items():
+            if cell.get("reach") != REACH_UNKNOWN:
+                known, strangers = grouped.setdefault((operation, specimen), ([], []))
+                if name in credentialed:
+                    known.append((name, cell))
+                else:
+                    strangers.append(cell)
+        return grouped
+
+    requests = (by_request(before), by_request(after))
+
+    def around(side: int, key: tuple[str, str, str]) -> tuple[
+        list[dict[str, Any]], list[dict[str, Any]]
+    ]:
+        known, strangers = requests[side].get((key[0], key[2]), ([], []))
+        return [cell for name, cell in known if name != key[1]], strangers
+
+    def public(side: int, key: tuple[str, str, str]) -> bool | None:
+        """Is this cell served to an unknown caller? None: nothing here says."""
+        known, strangers = around(side, key)
+        if strangers:
+            return any(cell.get("reach") == "reached" for cell in strangers)
+        return False if any(cell.get("reach") == "refused" for cell in known) else None
+
+    def recognised(key: tuple[str, str, str], cell: dict[str, Any]) -> bool:
+        """Is this refusal one an unknown caller would not have drawn?"""
+        if cell.get("reach") != "refused" or cell.get("status") == 401:
+            return False
+        known, strangers = around(1, key)
+        if strangers:
+            return all(other.get("status") != cell.get("status") for other in strangers)
+        # A 403 is about the caller, unless everybody gets it.
+        return cell.get("status") == 403 and not (
+            known and all(other.get("status") == 403 for other in known))
+
+    def answered_as_unknown(key: tuple[str, str, str], was: dict[str, Any],
+                            now: dict[str, Any]) -> bool:
+        if was.get("reach") != "reached" and (
+                was.get("reach") != "refused" or was.get("status") == 401):
+            return False
+        status = now.get("status")
+        if now.get("reach") == "reached" or status == was.get("status"):
+            return False
+        if status == 401 or status in _LOGIN_REDIRECTS:
+            return True
+        strangers = around(1, key)[1]
+        return now.get("reach") == "refused" and any(
+            cell.get("status") == status for cell in strangers)
+
+    dead: list[dict[str, Any]] = []
+    for identity in sorted(credentialed):
+        was = {key: cell for key, cell in before.items() if key[1] == identity}
+        now = {key: cell for key, cell in after.items() if key[1] == identity}
+        unknown_now = [
+            key for key, cell in was.items()
+            if key in now and answered_as_unknown(key, cell, now[key])
+        ]
+        known_still = any(recognised(key, cell) for key, cell in now.items())
+        reached = [public(1, key) for key, cell in now.items() if cell.get("reach") == "reached"]
+        if False in reached or (None in reached and (known_still or not unknown_now)):
+            continue
+        lost = [
+            key for key, cell in was.items()
+            if cell.get("reach") == "reached" and public(0, key) is not True
+            and key in now and now[key].get("reach") not in (REACH_UNKNOWN, "reached")
+        ]
+        if lost:
+            reason = "served_nowhere_now"
+            detail = f"served on {len(lost)} cell(s) in the baseline that do not serve it now"
+        elif unknown_now and not known_still:
+            reason = "refused_as_unknown_now"
+            detail = (f"known on {len(unknown_now)} cell(s) in the baseline that answer it "
+                      "as an unknown caller now")
+        else:
+            continue
+        dead.append({"identity": identity, "reason": reason, "detail": detail})
+    return dead
+
+
+def credentials_message(entries: Sequence[Mapping[str, Any]]) -> str:
+    """The sentence every channel prints for ``credentials_not_live``."""
+    names = ", ".join(quoted(entry.get("identity")) for entry in entries)
+    return (
+        f"this run cannot show the target still accepts the credential of {names}: "
+        + "; ".join(
+            f"{quoted(entry.get('identity'))} was {entry.get('detail')}" for entry in entries)
+        + ". An expired token refuses every request, so access that widened for that "
+        "identity would not show here. Renew the credential and re-run; if the access was "
+        "removed on purpose, record a new baseline."
+    )
+
+
+def compare(
+    baseline: dict[str, Any],
+    current: dict[str, Any],
+    *,
+    credentialed: Collection[str] | None = None,
+) -> dict[str, Any]:
     """Diff two matrix documents, oldest first.
+
+    ``credentialed`` names the identities that present a credential
+    (:func:`veridor.blastradius.credential_bearing_identities`). A matrix does
+    not record it, so without it ``credentials_not_live`` is empty: closing a
+    public route to an anonymous identity must not read as an expired token.
 
     Both are scrubbed first (:func:`veridor.redaction.scrub`), so the join
     compares like with like. A baseline read from disk went through
@@ -359,6 +518,11 @@ def compare(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]
                 # is the one failure a gate must never have, so the count is
                 # carried out and rendered above everything else.
                 blind += 1
+            if _carries_anothers_marker(now, key) and was.get("marker_scan") != "present":
+                # Reach needs two measurements to compare. This does not.
+                changes.append(_marker_appeared(key, was, now, (
+                    "the baseline could not measure this cell" if was_reach == REACH_UNKNOWN
+                    else "the baseline's response did not")))
             if was_reach == now_reach:
                 # NEITHER run measured it. There is no difference to report --
                 # a 429 in one run and a timeout in the other is two absences,
@@ -446,6 +610,28 @@ def compare(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]
                 "the status code changed without changing whether the identity "
                 "was served"))
 
+    # Cells the baseline does not have: a new endpoint, a new identity, a
+    # re-seeded specimen. There is no reach to compare, and none is claimed.
+    # Another identity's marker in the response needs no comparison: it is a
+    # fact about this run, and a new endpoint handing one tenant's record to
+    # another exited 0 with "operation_added" its only mention (measured).
+    # One that a reader already had, on a specimen this run re-seeded, is not
+    # more access than the baseline recorded.
+    already = {
+        (key[0], key[1], cell.get("marker_owner"))
+        for key, cell in before.items()
+        if cell.get("marker_scan") == "present" and key not in after
+        and isinstance(cell.get("marker_owner"), str)
+    }
+    for key in sorted(after.keys() - before.keys()):
+        now = after[key]
+        if (_carries_anothers_marker(now, key)
+                and (key[0], key[1], now.get("marker_owner")) not in already):
+            changes.append(_marker_appeared(key, None, now, "the baseline has no such cell"))
+
+    # Its names were read from the configuration, the matrices' through the scrub.
+    dead = _credentials_not_live(before, after, set(redaction.scrub(sorted(credentialed or ()))))
+
     counts: dict[str, int] = {}
     for change in changes:
         counts[change["kind"]] = counts.get(change["kind"], 0) + 1
@@ -497,6 +683,10 @@ def compare(baseline: dict[str, Any], current: dict[str, Any]) -> dict[str, Any]
         "blind_cells": blind,
         "blind_cells_not_probed": blind_not_probed,
         "blind_reasons": dict(sorted(blind_reasons.items())),
+        # Identities whose credential the baseline shows working and this run
+        # does not. No policy can see widened access for one of them, so a gate
+        # over it has not passed; see :func:`exit_code`.
+        "credentials_not_live": dead,
         "counts": counts,
         "significant": sum(1 for change in changes if change["significant"]),
         "changes": changes,
@@ -620,6 +810,11 @@ def render(drift: dict[str, Any]) -> str:
             "under --fail-on-drift it exits 3,\n     not 0. It is not a pass."
             f"{sides}"
         )
+    dead = drift.get("credentials_not_live") or []
+    if dead:
+        lines.append(textwrap.fill(
+            "!! NOT EVIDENCE THAT NOTHING OPENED: " + credentials_message(dead),
+            width=78, initial_indent="  ", subsequent_indent="     "))
     if incomparable:
         lines.append(
             f"  !! {incomparable} cell(s) EXIST IN ONLY ONE OF THE TWO RUNS and were "
@@ -809,6 +1004,11 @@ def exit_code(drift: dict[str, Any], policy: str) -> int:
     exited 0 under ``opened`` and ``any``. A difference (1) still outranks it.
     A comparison where some cells were measured in both runs and others were
     not is partial blindness, which is reported and not gated.
+
+    A credential the baseline shows working and this run does not is the same
+    3: every cell of that identity is refused whatever the target would serve
+    it, so neither policy could have fired for it. See
+    :func:`_credentials_not_live`.
     """
     if policy == "none":
         return 0
@@ -820,4 +1020,6 @@ def exit_code(drift: dict[str, Any], policy: str) -> int:
         raise DriftError(f"unknown drift policy {quoted(policy)}")
     if moved:
         return 1
-    return EXIT_NOTHING_COMPARED if measured_in_both(drift) <= 0 else 0
+    if measured_in_both(drift) <= 0 or drift.get("credentials_not_live"):
+        return EXIT_NOTHING_COMPARED
+    return 0

@@ -33,7 +33,12 @@ from collections import Counter
 from dataclasses import dataclass
 from typing import Any, Iterable, Mapping, Sequence
 
-from veridor.core import CAPSULE_EXIT_CODES, CONFIGURATION_UNSENT_ERRORS, probe_answered
+from veridor.core import (
+    CAPSULE_EXIT_CODES,
+    CONFIGURATION_UNSENT_ERRORS,
+    SERVED_UNPROVEN_CONTROLS,
+    probe_answered,
+)
 from veridor.terminal import quoted
 
 #: The ``--fail-on`` choices, in the order ``--help`` lists them.
@@ -142,8 +147,9 @@ REASON_TEXT: dict[str, str] = {
         "at least one denial expectation held only against a denial that a "
         "fabricated credential received too, or that no fabricated credential "
         "was sent to compare with or whose fabricated credential's request "
-        "failed or drew neither a refusal nor a success, so it did not "
-        "establish who was denied"
+        "failed or drew neither a refusal nor a success, or only a success "
+        "that nothing shows was given to a credential the target recognised, so "
+        "it did not establish who was denied"
     ),
 }
 
@@ -190,12 +196,15 @@ REASON_COUNTED: dict[str, tuple[str, str]] = {
         "{count} denial expectation held only against a denial that a fabricated "
         "credential received too, or that no fabricated credential was sent to "
         "compare with or whose fabricated credential's request failed or drew "
-        "neither a refusal nor a success, so it did not establish who was denied",
+        "neither a refusal nor a success, or only a success that nothing shows "
+        "was given to a credential the target recognised, so it did not establish "
+        "who was denied",
         "{count} denial expectations held only against a denial that a fabricated "
         "credential received too, or that no fabricated credential was sent to "
         "compare with or whose fabricated credential's request failed or drew "
-        "neither a refusal nor a success, so they did not establish who was "
-        "denied",
+        "neither a refusal nor a success, or only a success that nothing shows "
+        "was given to a credential the target recognised, so they did not "
+        "establish who was denied",
     ),
 }
 
@@ -222,7 +231,12 @@ def describe(reason: Mapping[str, Any]) -> str:
     counted = isinstance(count, int) and not isinstance(count, bool)
     if counted and code in REASON_COUNTED:
         one, many = REASON_COUNTED[code]
-        return (one if count == 1 else many).format(count=count)
+        text = (one if count == 1 else many).format(count=count)
+        opened = reason.get("access_opened")
+        if isinstance(opened, int) and not isinstance(opened, bool) and opened > 0:
+            text += (f"; the baseline recorded {opened} of them as a refusal, or could not "
+                     "grade it, and the target gives access now")
+        return text
     text = REASON_TEXT.get(code, f"reason {code}")
     return f"{text} (count {count})" if counted else text
 
@@ -286,11 +300,19 @@ def _new_findings(result: Mapping[str, Any]) -> Sequence[Mapping[str, Any]]:
     return (result.get("regression") or {}).get("new") or ()
 
 
+def _access_opened(result: Mapping[str, Any]) -> list[Any]:
+    """Findings the baseline recorded as a refusal, or could not grade, that are
+    access now (``core._access_opened``). What was accepted is not what is there."""
+    return _security_findings((result.get("regression") or {}).get("access_opened") or ())
+
+
 def _policy_findings(policy: str, result: Mapping[str, Any]) -> list[Any]:
     """The findings ``policy`` gates on, each once, in document order.
 
     ``new``, ``any``, and ``none`` keep their meaning for every finding that is
-    about the target. ``confirmed`` gates on proof rather than on novelty: it
+    about the target. ``new`` includes a finding the baseline holds as a
+    refusal that is access now: the id is old and the access is not.
+    ``confirmed`` gates on proof rather than on novelty: it
     fires only when a response actually carried another identity's marker,
     whether that finding is new, unchanged, or escalated from a weaker grade in
     the baseline.
@@ -319,12 +341,12 @@ def _policy_findings(policy: str, result: Mapping[str, Any]) -> list[Any]:
     new = _security_findings(_new_findings(result))
     if policy != "new+confirmed":
         # `new`, and -- as before the move -- anything unrecognised.
-        return new
+        return new + _access_opened(result)
     # new+confirmed: the union, deduplicated on the finding id (the regression
     # diff holds copies of the same findings, keyed by id).
     selected: list[Any] = []
     seen: set[Any] = set()
-    for finding in list(new) + _confirmed_findings(findings):
+    for finding in new + _access_opened(result) + _confirmed_findings(findings):
         key = finding.get("id") or id(finding)
         if key in seen:
             continue
@@ -789,6 +811,22 @@ def _unauthenticated_message(blocked: Sequence[str]) -> str:
     )
 
 
+def _served_unproven(unproven: Sequence[Mapping[str, Any]]) -> list[Mapping[str, Any]]:
+    """The entries whose expectation accepted a success, not a denial."""
+    return [entry for entry in unproven if entry.get("control") in SERVED_UNPROVEN_CONTROLS]
+
+
+def _served_unproven_message(entries: Sequence[Mapping[str, Any]]) -> str:
+    names = ", ".join(sorted({quoted(entry["identity"]) for entry in entries}))
+    return (
+        f"veridor: {len(entries)} expectation(s) were satisfied by a success without the "
+        "excluded marker, and nothing shows the target recognised the credential it "
+        f"answered ({names}). An expired token would have matched too, so those "
+        "boundaries are unverified rather than verified. Give the identity a "
+        "marker_probe naming something it should be served, or fix the one that failed."
+    )
+
+
 def _liveness_message(unproven: Sequence[Mapping[str, Any]]) -> str:
     names = ", ".join(sorted({quoted(entry["identity"]) for entry in unproven}))
     # Some denials had no sham to compare with -- a write, or no header to
@@ -977,7 +1015,12 @@ def evaluate(
         if not exit_code:
             exit_code = _liveness_exit_code(options, result)
             if exit_code:
-                messages.append(_liveness_message(unproven))
+                served = _served_unproven(unproven)
+                denials = [entry for entry in unproven if entry not in served]
+                if denials:
+                    messages.append(_liveness_message(denials))
+                if served:
+                    messages.append(_served_unproven_message(served))
 
     # -- the reasons, every condition, enforced or not ----------------------
     reasons: list[dict[str, Any]] = []
@@ -991,6 +1034,9 @@ def evaluate(
             count=len(selected),
             by_grade=_grade_counts(selected),
             finding_ids=[str(f.get("id")) for f in selected],
+            **({"access_opened": opened} if (opened := len(
+                {f.get("id") for f in selected}
+                & {f.get("id") for f in _access_opened(result)})) else {}),
         ))
     selected_ids = {f.get("id") for f in selected}
     unselected = [f for f in security if f.get("id") not in selected_ids]

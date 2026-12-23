@@ -538,12 +538,48 @@ same reason, a comparison in which not one cell was measured in both runs exits
 `3` under `opened` or `any`, not `0`. A baseline recorded while the target was
 down is the usual cause: every cell in it is `unknown`, so every later
 comparison is `unknown → something` and neither policy could fire. Measured
-without this rule, such a baseline lets the gate exit `0` against the demo target
+without these rules, such a baseline lets the gate exit `0` against the demo target
 serving another tenant's invoice. A redirect does not count as measured either:
 Veridor never follows one, so nothing behind it was observed. A baseline
 recorded while every request was redirected — a login wall, an SSO proxy, a
 maintenance page, `http://` for an https-only host — measured nothing, and
 `map` exits `3` when it records one. `--fail-on-drift none` still exits `0`.
+
+An expired token refuses every request, and a refusal is never drift that
+`opened` fails on, so a gate run with a dead credential could not see access
+widen for that identity. When the baseline shows a credential working and this
+run does not, `opened` and `any` exit `3` (unless something else moved, which
+exits `1`), and the identity is listed in the drift report's
+`credentials_not_live`. Two signs count: the identity was served somewhere in
+the baseline and is served nowhere now, or a cell that knew it in the baseline
+(served, `403`, `404`) now answers it the way it answers an unknown caller: a
+`401`, a `302` to a login page, or whatever an identity with no credential
+draws there. The second is dropped when another answer shows it is still known.
+
+A route that serves an unknown caller proves nothing. Declare an identity with
+`"headers": {}` so Veridor can see which routes those are and what a refusal of
+an unknown caller looks like. Without one it goes by what the other identities
+draw, and an API that answers an expired token with a `403` or `404` can still
+pass.
+
+Closing the only route an identity was served, on purpose, exits `3` as well,
+because some gateways answer an expired token with the same `403`. Check the
+credential, then record a new baseline. Recording a baseline while every answer
+an identity draws is a `401` prints a warning, and exits `3` with
+`--require-complete`; so does adding an identity the baseline does not know,
+until it is recorded.
+
+Another identity's marker in a response counts as `marker_appeared` even where
+the baseline has nothing to compare: a new endpoint, a new identity, a cell the
+baseline could not measure. It exits `1` even when not one cell was measured in
+both runs. A re-seeded specimen counts too, unless the baseline already
+recorded that identity reading that marker on the same operation, under a
+specimen this run no longer has.
+
+If the declared marker is in no response at all, not even its owner's, `map`
+says `MARKER WAS NEVER SEEN` and adds a `marker_never_observed` note to the
+candidates document: neither `marker_reach` nor `marker_appeared` could have
+fired. That is a warning, and the exit code does not change.
 
 ### A probe nobody answered is not a finding, and not a pass
 
@@ -671,7 +707,30 @@ Coverage still cannot fail silently, and this is the half that matters:
   `406`, `407`, `429` or `5xx`). A check where every identity is refused is
   not judged: it says "nobody may have this", and a dead token being refused
   is that declaration coming true. Under `--require-complete` an unproven
-  denial exits 3. The fabricated credential is not shaped like your token, so
+  denial exits 3.
+
+  Some APIs deny with a `200` and an error body, GraphQL among them, so
+  `{"status": [200], "excludes_marker": "owner"}` holds for a dead token just
+  as it does for a refused attacker. Such an expectation is unproven too
+  (`"control": "control_served"`) when the fabricated credential was served on
+  the same request and nothing proved the identity live. Here three more things
+  prove it: being served its own marker in a check, where an unknown caller is
+  not; being served where an unknown caller is redirected; and drawing a refusal
+  other than `401` that the fabricated credential did not. One proof anywhere in
+  the run is enough, for a session under any of its logins and any value of its
+  cookie, because the question is whether the credential works at all. A denial
+  keeps the stricter rule above.
+
+  No fabricated credential goes with a `POST`, and one that draws a `400` or a
+  `429` says nothing; there, an identity with no credential served in the same
+  check shows the same thing. With neither, and in a sequence step, the
+  expectation is unproven only when that identity's own `marker_probe` failed
+  (`"control": "marker_probe_failed"`), so **a GraphQL check sent as a `POST`,
+  with no anonymous identity in it and no `marker_probe`, still passes on an
+  expired token**. An API that refuses the fabricated credential is not
+  questioned.
+
+  The fabricated credential is not shaped like your token, so
   a target that refuses a malformed credential but serves a well-formed
   expired one as anonymous can let its refusal prove an expired token live.
   In `liveness.unproven`, an unproven denial of a `"reestablish": "check"`
@@ -863,6 +922,11 @@ The matrix is a scanning-shaped workload and is treated as one.
   and how to narrow it. **20,000 is an absolute ceiling** no flag raises.
 - **Rate limited and sequential.** `--rate` defaults to 2 req/s and is capped at
   **10 req/s**. There is no flag that disables the limiter.
+- **Each response has a limit of its own.** `target.timeout_seconds` bounds one
+  wait: connecting to one address, or the gap before the next bytes arrive. The
+  whole response gets four times that, so a target that sends a byte at a time
+  cannot hold a run open. It is graded like any other timeout. `run` and
+  `mutate` keep the same limit.
 - **The run has a wall clock.** `--max-run-seconds` defaults to **1,800s (30m)**
   and is capped at 7,200s (2h). It is a *stop*, not a budget: the matrix reports
   a partial grid, and the cells it never reached read `unknown`, never "no
@@ -1049,6 +1113,19 @@ is refused with exit `2` even when it was meant as a note, so a root
 Start such a key with `_`
 (`_checksum`, `_remark`), as every such refusal says.
 
+An identity's credential goes inside `headers`. When nothing in there is the
+identity's own (no session, and no header beyond the standard ones, a routing
+one such as `X-Tenant-Id`, or a gateway key other identities send too), a key
+beside `headers` that names a credential (`token`, `api_key`, `PRIVATE-TOKEN`,
+`request_headers`) is refused with exit `2`, because it would not be sent. A key
+spelled as a request header (`Authorization`, `Cookie`, any `X-` or `Sec-` name)
+is refused on every identity. The names are a list, so one Veridor does not know
+still loads in silence.
+
+A key written twice in the same object is refused too, in the config and in a
+hooks file: JSON keeps the last one and drops the first in silence. Only a key
+that starts with `_` and holds text may repeat.
+
 Requests go straight to `base_url` unless `http_proxy` or `https_proxy` (in
 either case) is set for its scheme and `no_proxy` does not name its host. Then
 they go through that proxy, and Veridor says so on stderr before the first
@@ -1163,7 +1240,9 @@ identity that owns the marker. It is a **control, not a check**: it produces no
 finding, never enters `probes`, and never changes the check tally. It fails
 closed — a request error, an unscannable body, or a missing marker all withhold
 the licence. Like a check, it is rejected at load time if its own request would
-carry the marker it later matches.
+carry the marker it later matches. When it fails, the console and every report
+say so (`Marker probe failed`; `failedMarkerProbes` in SARIF) with the reason;
+on its own that does not change the exit code.
 
 What it proves is narrower: the marker is **live somewhere**, not that the path
 under test can surface it. A run that leans on it says so, on the console and in
@@ -1574,14 +1653,19 @@ statuses, producing:
 - `new` — present now, absent from the baseline;
 - `resolved` — present in the baseline, absent now;
 - `unchanged` — present in both;
-- `escalated` — unchanged, but the grade rose to `confirmed` since the baseline.
+- `escalated` — unchanged, but the grade rose to `confirmed` since the baseline,
+  or the finding is access now (`vulnerable`) and was not then;
+- `access_opened` — the second kind of `escalated`, on its own. Written only when
+  there is one. The fingerprint does not include the status the target answered,
+  so a `404` you accepted where you declared `403` and a `200` that later serves
+  the record are the same finding. Accepting the first does not accept the second.
 
 `--fail-on` selects the exit-code policy:
 
 | Policy | Exits `1` when |
 | --- | --- |
 | `new+confirmed` (default) | Either of the two below fires. |
-| `new` | A finding is absent from the baseline. |
+| `new` | A finding is absent from the baseline, or is in `access_opened`. |
 | `any` | Any finding about the target exists (`vulnerable` or `unexpected_denial`), new or not. An `inconclusive` one does not count. |
 | `confirmed` | Any finding is graded `confirmed`, whether it is new, unchanged, or newly escalated. |
 | `none` | Never. Report-only — `veridor run` exits `0` under this policy even when `--openapi` is passed and boundary coverage cannot be measured. |
@@ -2464,9 +2548,9 @@ added until the next measurement:
 
 | Tier | Tests | Wall time | Contains |
 | --- | --- | --- | --- |
-| `fast` | 2,657 | **13.9s** | Pure unit tests: config validation, fingerprints, parsing, scoring arithmetic, report rendering, documentation contracts |
-| `slow` | 1,014 | 349.7s; 91.2s with `--jobs 4` | Anything that stands up a loopback HTTP server, drives a live target, or spawns a subprocess |
-| both | 3,671 | 364.0s | The whole suite, in one process, with no guard |
+| `fast` | 2,704 | **13.9s** | Pure unit tests: config validation, fingerprints, parsing, scoring arithmetic, report rendering, documentation contracts |
+| `slow` | 1,048 | 349.7s; 91.2s with `--jobs 4` | Anything that stands up a loopback HTTP server, drives a live target, or spawns a subprocess |
+| both | 3,752 | 364.0s | The whole suite, in one process, with no guard |
 
 `--jobs N` runs the slow tier in N worker processes that take whole test
 classes from one queue. The run fails unless every worker finished and,

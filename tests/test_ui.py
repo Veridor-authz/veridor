@@ -679,6 +679,15 @@ class DriftPanelCoverageTest(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         return json.loads(result.stdout)
 
+    def test_the_panel_names_a_credential_that_stopped_working(self) -> None:
+        dead = [{"identity": "attacker", "detail": "served on 1 cell(s) in the baseline"}]
+        shown, control = self._panels([
+            self._document(6, measured_in_both_cells=6, credentials_not_live=dead),
+            self._document(6, measured_in_both_cells=6, credentials_not_live=[])])
+        self.assertIn("attacker", json.dumps(shown))
+        self.assertIn("NOT EVIDENCE THAT NOTHING OPENED", json.dumps(shown))
+        self.assertNotIn("NOT EVIDENCE", json.dumps(control))
+
     def test_the_panel_states_the_coverage_drift_render_states(self) -> None:
         from veridor import drift
 
